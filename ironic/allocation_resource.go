@@ -250,15 +250,6 @@ func (r *allocationV1Resource) Create(
 			)
 			return
 		}
-		// If candidate nodes are provided, we don't set NodeUUID
-	} else {
-		// If neither candidate nodes nor node is specified, we cannot create the allocation
-		resp.Diagnostics.AddAttributeError(
-			path.Root("candidate_nodes"),
-			"Missing Candidate Nodes or Node",
-			"At least one of 'candidate_nodes' or 'node' must be specified to create an allocation.",
-		)
-		return
 	}
 
 	// Handle traits list

@@ -69,6 +69,43 @@ func TestAccIronicAllocation(t *testing.T) {
 	})
 }
 
+func TestAccIronicAllocationNoCandidates(t *testing.T) {
+	var node nodes.Node
+	var allocation allocations.Allocation
+
+	nodeName := th.RandomString("TerraformACC-Node-", 8)
+	allocationName := th.RandomString("TerraformACC-Allocation-", 8)
+	resourceClass := th.RandomString("baremetal-", 8)
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV5ProviderFactories: protoV5ProviderFactories(),
+		CheckDestroy:             testAccAllocationDestroy,
+		Steps: []resource.TestStep{
+			{
+				Config: testAccAllocationResourceNoCandidates(nodeName, resourceClass, allocationName),
+				Check: resource.ComposeTestCheckFunc(
+					CheckNodeExists("ironic_node."+nodeName, &node),
+					testAccCheckAllocationExists(
+						"ironic_allocation_v1."+allocationName,
+						&allocation,
+					),
+					resource.TestCheckResourceAttr(
+						"ironic_allocation_v1."+allocationName,
+						"state",
+						"active",
+					),
+					resource.TestCheckResourceAttrPtr(
+						"ironic_allocation_v1."+allocationName,
+						"node_uuid",
+						&node.UUID,
+					),
+				),
+			},
+		},
+	})
+}
+
 func TestAccIronicAllocationV1_importBasic(t *testing.T) {
 	nodeName := th.RandomString("TerraformACC-Node-", 8)
 	allocationName := th.RandomString("TerraformACC-Allocation-", 8)
@@ -230,6 +267,30 @@ func testAccAllocationResource(node, resourceClass, allocation string) string {
 			candidate_nodes = [
 				"${ironic_node.%s.id}"
 			]
+		}`, node, node, resourceClass, allocation, allocation, resourceClass, node)
+}
+
+func testAccAllocationResourceNoCandidates(node, resourceClass, allocation string) string {
+	return fmt.Sprintf(`
+		resource "ironic_node" "%s" {
+			name = "%s"
+			driver = "fake-hardware"
+			available = true
+			target_power_state = "power off"
+
+			boot_interface = "fake"
+			deploy_interface = "fake"
+			management_interface = "fake"
+			power_interface = "fake"
+			resource_class = "%s"
+			vendor_interface = "no-vendor"
+		}
+
+		resource "ironic_allocation_v1" "%s" {
+			name = "%s"
+			resource_class = "%s"
+
+			depends_on = [ironic_node.%s]
 		}`, node, node, resourceClass, allocation, allocation, resourceClass, node)
 }
 

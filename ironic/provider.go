@@ -2,13 +2,17 @@ package ironic
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"os"
 
 	"github.com/gophercloud/gophercloud/v2"
+	"github.com/gophercloud/gophercloud/v2/openstack"
 	"github.com/gophercloud/gophercloud/v2/openstack/baremetal/apiversions"
 	"github.com/gophercloud/gophercloud/v2/openstack/baremetal/httpbasic"
 	"github.com/gophercloud/gophercloud/v2/openstack/baremetal/noauth"
+	"github.com/gophercloud/gophercloud/v2/openstack/config"
+	"github.com/gophercloud/gophercloud/v2/openstack/config/clouds"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/ephemeral"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
@@ -25,11 +29,12 @@ type Meta struct {
 
 // Shared descriptions for provider attributes to ensure consistency.
 var frameworkDescriptions = map[string]string{
-	"url":                "The authentication endpoint for Ironic",
+	"url":                "The endpoint for Ironic. Required for noauth and http_basic auth strategies. Optional for keystone (used as endpoint override; otherwise resolved from the service catalog).",
 	"inspector":          "The endpoint for Ironic inspector",
 	"microversion":       "The microversion to use for Ironic",
 	"timeout":            "Wait at least the specified number of seconds for the API to become available",
-	"auth_strategy":      "Determine the strategy to use for authentication with Ironic services, Possible values: noauth, http_basic. Defaults to noauth.",
+	"auth_strategy":      "Determine the strategy to use for authentication with Ironic services. Possible values: noauth, http_basic, keystone. Defaults to noauth.",
+	"cloud":              "An entry in a clouds.yaml file to use for authentication. Falls back to the OS_CLOUD environment variable. Only used when auth_strategy is keystone.",
 	"ironic_username":    "Username to be used by Ironic when using `http_basic` authentication",
 	"ironic_password":    "Password to be used by Ironic when using `http_basic` authentication",
 	"inspector_username": "Username to be used by Ironic Inspector when using `http_basic` authentication",
@@ -54,6 +59,7 @@ type IronicProviderModel struct {
 	Microversion      types.String `tfsdk:"microversion"`
 	Timeout           types.Int64  `tfsdk:"timeout"`
 	AuthStrategy      types.String `tfsdk:"auth_strategy"`
+	Cloud             types.String `tfsdk:"cloud"`
 	IronicUsername    types.String `tfsdk:"ironic_username"`
 	IronicPassword    types.String `tfsdk:"ironic_password"`
 	InspectorUsername types.String `tfsdk:"inspector_username"`
@@ -89,7 +95,7 @@ func (p *IronicProvider) Schema(
 	res.Schema = schema.Schema{
 		Attributes: map[string]schema.Attribute{
 			"url": schema.StringAttribute{
-				Required:    true,
+				Optional:    true,
 				Description: frameworkDescriptions["url"],
 			},
 			"inspector": schema.StringAttribute{
@@ -107,6 +113,10 @@ func (p *IronicProvider) Schema(
 			"auth_strategy": schema.StringAttribute{
 				Optional:    true,
 				Description: frameworkDescriptions["auth_strategy"],
+			},
+			"cloud": schema.StringAttribute{
+				Optional:    true,
+				Description: frameworkDescriptions["cloud"],
 			},
 			"ironic_username": schema.StringAttribute{
 				Optional:    true,
@@ -155,13 +165,6 @@ func (p *IronicProvider) Configure(
 			url = v
 		}
 	}
-	if url == "" {
-		res.Diagnostics.AddError(
-			"Missing Ironic URL",
-			"The 'url' field is required for the Ironic provider.",
-		)
-		return
-	}
 	tflog.Debug(ctx, "Setting up ironic endpoint", map[string]any{"url": url})
 
 	// Get microversion with environment variable fallback and default
@@ -184,10 +187,33 @@ func (p *IronicProvider) Configure(
 		}
 	}
 
-	if authStrategy == "http_basic" {
+	// Warn if cloud is set but auth_strategy is not keystone
+	cloud := data.Cloud.ValueString()
+	if cloud == "" {
+		if v := os.Getenv("OS_CLOUD"); v != "" {
+			cloud = v
+		}
+	}
+	if cloud != "" && authStrategy != "keystone" {
+		res.Diagnostics.AddWarning(
+			"Cloud attribute ignored",
+			"The 'cloud' attribute is only used when auth_strategy is 'keystone' and will be ignored.",
+		)
+	}
+
+	// Validate url is set for non-keystone strategies
+	if url == "" && authStrategy != "keystone" {
+		res.Diagnostics.AddError(
+			"Missing Ironic URL",
+			"The 'url' field is required when auth_strategy is 'noauth' or 'http_basic'.",
+		)
+		return
+	}
+
+	switch authStrategy {
+	case "http_basic":
 		tflog.Debug(ctx, "Using http_basic auth_strategy")
 
-		// Get Ironic credentials with environment variable fallback
 		ironicUser := data.IronicUsername.ValueString()
 		if ironicUser == "" {
 			if v := os.Getenv("IRONIC_HTTP_BASIC_USERNAME"); v != "" {
@@ -218,8 +244,31 @@ func (p *IronicProvider) Configure(
 		ironic.Microversion = microversion
 		meta.Client = ironic
 
-	} else {
+	case "keystone":
+		tflog.Debug(ctx, "Using keystone auth_strategy")
+
+		ironic, err := configureKeystone(ctx, cloud, url, microversion)
+		if err != nil {
+			res.Diagnostics.AddError(
+				"Keystone authentication failed",
+				fmt.Sprintf("Error: %s", err.Error()),
+			)
+			return
+		}
+
+		meta.Client = ironic
+
+	default:
 		tflog.Debug(ctx, "Using noauth auth_strategy")
+
+		if url == "" {
+			res.Diagnostics.AddError(
+				"Missing Ironic URL",
+				"The 'url' field is required when auth_strategy is 'noauth'.",
+			)
+			return
+		}
+
 		ironic, err := noauth.NewBareMetalNoAuth(noauth.EndpointOpts{
 			IronicEndpoint: url,
 		})
@@ -230,6 +279,7 @@ func (p *IronicProvider) Configure(
 			)
 			return
 		}
+
 		ironic.Microversion = microversion
 		meta.Client = ironic
 	}
@@ -245,6 +295,59 @@ func (p *IronicProvider) Configure(
 	res.DataSourceData = &meta
 	res.ResourceData = &meta
 	res.EphemeralResourceData = &meta
+}
+
+func configureKeystone(
+	ctx context.Context,
+	cloudName string,
+	url string,
+	microversion string,
+) (*gophercloud.ServiceClient, error) {
+	var authOpts gophercloud.AuthOptions
+	var endpointOpts gophercloud.EndpointOpts
+	var tlsConfig *tls.Config
+
+	if cloudName != "" {
+		var err error
+		authOpts, endpointOpts, tlsConfig, err = clouds.Parse(
+			clouds.WithCloudName(cloudName),
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse clouds.yaml: %w", err)
+		}
+	} else {
+		var err error
+		authOpts, err = openstack.AuthOptionsFromEnv()
+		if err != nil {
+			return nil, fmt.Errorf("failed to read OpenStack environment variables: %w", err)
+		}
+	}
+
+	authOpts.AllowReauth = true
+
+	providerClient, err := config.NewProviderClient(
+		ctx, authOpts, config.WithTLSConfig(tlsConfig),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("keystone authentication failed: %w", err)
+	}
+
+	var ironic *gophercloud.ServiceClient
+	if url != "" {
+		ironic = &gophercloud.ServiceClient{
+			ProviderClient: providerClient,
+			Endpoint:       gophercloud.NormalizeURL(url),
+			Type:           "baremetal",
+		}
+	} else {
+		ironic, err = openstack.NewBareMetalV1(providerClient, endpointOpts)
+		if err != nil {
+			return nil, fmt.Errorf("failed to locate baremetal service in catalog: %w", err)
+		}
+	}
+
+	ironic.Microversion = microversion
+	return ironic, nil
 }
 
 func (p *IronicProvider) DataSources(ctx context.Context) []func() datasource.DataSource {
